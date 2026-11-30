@@ -1,3 +1,5 @@
+mod models;
+
 use clap::{Args, Parser, Subcommand};
 use std::ffi::CString;
 use std::io::{IsTerminal, Read};
@@ -23,6 +25,16 @@ struct VoiceCliOptions {
     ref_text: *const c_char,
     voice_profile: *const c_char,
     save_profile: *const c_char,
+    model_arch: *const c_char,
+    resolved_model_path: *const c_char,
+    download_url: *const c_char,
+    fallback_url: *const c_char,
+    prompt_audio: *const c_char,
+    style_prompt: *const c_char,
+    cfg_scale: f32,
+    diffusion_steps: i32,
+    seed: i64,
+    no_retry: i32,
 }
 
 extern "C" {
@@ -61,14 +73,12 @@ extern "C" {
         prompt: *const c_char,
         opts: *const VoiceCliOptions,
     ) -> i32;
-    fn c_extract_profile(
+    fn c_extract_profile_ex(
         audio_path: *const c_char,
         ref_text: *const c_char,
         output_profile_path: *const c_char,
-        model_override: *const c_char,
+        opts: *const VoiceCliOptions,
     ) -> i32;
-    fn c_download_models(preset: *const c_char) -> i32;
-    fn c_print_system_info();
 }
 
 #[derive(Args, Clone, Debug)]
@@ -101,11 +111,11 @@ struct CommonSynthArgs {
     #[arg(long, default_value_t = 600)]
     chunk_size: usize,
 
-    /// Language code: auto, en, de, fr, es, it, pt, zh, ja, ko, ru
+    /// Language code: auto, en, de, fr, es, it, pt, zh, ja, ko, ru (auto-inferred by VoxCPM2)
     #[arg(long, short = 'l')]
     lang: Option<String>,
 
-    /// Model preset or GGUF filename (bf16, q8, q4, 0.6b, fast, tiny)
+    /// Model preset, filename, or GGUF path (e.g. voxcpm2-q4, voxcpm2-q8, q4, q8, bf16, 0.6b, tiny)
     #[arg(long, short = 'm')]
     model: Option<String>,
 
@@ -113,25 +123,45 @@ struct CommonSynthArgs {
     #[arg(long, short = 'j', default_value_t = 0)]
     threads: i32,
 
-    /// Sampling temperature (0.0 = greedy, default from settings.json: 0.9)
+    /// Sampling/CFM temperature (default: 0.9 Qwen3-TTS, 1.0 VoxCPM2)
     #[arg(long, default_value_t = -1.0)]
     temperature: f32,
 
-    /// Nucleus sampling top-p probability (0.0 to 1.0, default: 1.0)
+    /// Nucleus sampling top-p probability (Qwen3-TTS, 0.0 to 1.0, default: 1.0)
     #[arg(long, default_value_t = 0.0)]
     top_p: f32,
 
-    /// Top-k sampling count (0 = disabled, default: 50)
+    /// Top-k sampling count (Qwen3-TTS, 0 = disabled, default: 50)
     #[arg(long, default_value_t = -1)]
     top_k: i32,
 
-    /// Repetition penalty (default: 1.05)
+    /// Repetition penalty (Qwen3-TTS, default: 1.05)
     #[arg(long, default_value_t = 0.0)]
     repetition_penalty: f32,
 
-    /// Maximum audio tokens per generation pass (default: 4096)
+    /// Maximum audio tokens/patches per generation pass
     #[arg(long, default_value_t = 0)]
     max_tokens: i32,
+
+    /// Classifier-Free Guidance scale for VoxCPM2 (default: 2.0)
+    #[arg(long, default_value_t = 0.0)]
+    cfg_scale: f32,
+
+    /// Number of CFM diffusion steps for VoxCPM2 (default: 10)
+    #[arg(long, default_value_t = 0)]
+    steps: i32,
+
+    /// Fixed RNG seed for reproducible VoxCPM2 synthesis (-1 = random)
+    #[arg(long, default_value_t = -1)]
+    seed: i64,
+
+    /// Disable automatic badcase retry on anomalously long VoxCPM2 outputs
+    #[arg(long)]
+    no_retry: bool,
+
+    /// Never prompt interactively for model selection/download (fail fast in scripts/CI)
+    #[arg(long)]
+    non_interactive: bool,
 
     /// Use low-latency streaming vocoder synthesis
     #[arg(long)]
@@ -141,7 +171,7 @@ struct CommonSynthArgs {
     #[arg(long, default_value_t = 1.0)]
     stream_chunk_sec: f32,
 
-    /// Peak-normalize output audio to -0.5 dBFS
+    /// Peak-normalize output audio to -1.0 dBFS
     #[arg(long)]
     normalize: bool,
 
@@ -156,11 +186,11 @@ struct CommonSynthArgs {
 
 #[derive(Parser)]
 #[command(name = "voicecli")]
-#[command(version = "0.4.0")]
+#[command(version = "0.5.0")]
 #[command(author = "Antigravity")]
 #[command(
-    about = "High-Performance Native Qwen3-TTS CLI (Rust + C/C++ GGML)",
-    long_about = "Standalone native Qwen3-TTS engine for Voice Design (style), zero-shot & full-ICL Voice Cloning (clone), built-in CustomVoice speakers (speak), and cached voice profiles."
+    about = "High-Performance Native Dual-Engine TTS CLI (Qwen3-TTS & VoxCPM2 2B, Rust + C/C++ GGML)",
+    long_about = "Standalone single-binary native TTS engine supporting VoxCPM2 2B (48kHz multilingual across 30 languages, Voice Design, Controllable/Ultimate Cloning) and Qwen3-TTS (VoiceDesign, Base, CustomVoice)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -169,13 +199,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate speech using natural-language Voice Design descriptions
+    /// Generate speech using natural-language Voice Design descriptions (optional -p on VoxCPM2)
     Style {
         #[command(flatten)]
         common: CommonSynthArgs,
 
-        /// Acoustic style description (e.g. "gender: Male. pitch: Low. speed: Fast-paced.")
-        #[arg(long, short = 'p')]
+        /// Acoustic style description (e.g. "Warm baritone male voice, calm and clear")
+        #[arg(long, short = 'p', default_value = "")]
         prompt: String,
 
         /// Path to save the generated .wav file (use "-" for stdout)
@@ -191,7 +221,11 @@ enum Commands {
         #[arg(long, short = 'a')]
         audio_in: Option<String>,
 
-        /// Transcript of the reference audio (enables high-fidelity Full-ICL voice cloning)
+        /// Distinct continuation audio clip for VoxCPM2 combined ref + continuation cloning
+        #[arg(long)]
+        prompt_audio: Option<String>,
+
+        /// Transcript of the reference/prompt audio (enables Full-ICL / Ultimate voice cloning)
         #[arg(long)]
         ref_text: Option<String>,
 
@@ -199,11 +233,15 @@ enum Commands {
         #[arg(long)]
         ref_file: Option<String>,
 
-        /// Use a pre-extracted voice profile (.json or .bin) for instant cloning
+        /// Optional style guidance for VoxCPM2 controllable cloning (e.g. "Cheerful, slightly faster")
+        #[arg(long, short = 'p', default_value = "")]
+        prompt: String,
+
+        /// Use a pre-extracted voice profile (.vcp2, .json, or .bin) for instant cloning
         #[arg(long)]
         voice_profile: Option<String>,
 
-        /// Save the extracted voice profile (.json or .bin) for fast future reuse
+        /// Save the extracted voice profile (.vcp2, .json, or .bin) for fast future reuse
         #[arg(long)]
         save_profile: Option<String>,
 
@@ -211,16 +249,16 @@ enum Commands {
         #[arg(long, short = 'o', default_value = "clone_output.wav")]
         output: String,
     },
-    /// Generate speech using built-in CustomVoice named speakers
+    /// Generate speech directly (VoxCPM2) or with named Qwen3-TTS CustomVoice speakers
     Speak {
         #[command(flatten)]
         common: CommonSynthArgs,
 
-        /// Speaker name (or use --list-speakers to inspect available speakers)
-        #[arg(long, short = 'S', default_value = "Vivian")]
-        speaker: String,
+        /// Built-in speaker name for Qwen3-TTS CustomVoice (omit on VoxCPM2; defaults to Vivian on Qwen3-TTS)
+        #[arg(long, short = 'S')]
+        speaker: Option<String>,
 
-        /// List all available built-in speakers in the CustomVoice model
+        /// List all available built-in speakers in a Qwen3-TTS CustomVoice model
         #[arg(long)]
         list_speakers: bool,
 
@@ -232,13 +270,17 @@ enum Commands {
         #[arg(long, short = 'o', default_value = "speak_output.wav")]
         output: String,
     },
-    /// Pre-extract and save a reusable voice profile (.json or .bin) from reference audio
+    /// Pre-extract and save a reusable voice profile (.vcp2 / .json / .bin) from reference audio
     Profile {
         /// Path to the reference audio file (.wav, .mp3, .flac, .ogg, .m4a)
         #[arg(long, short = 'a')]
         audio_in: String,
 
-        /// Optional transcript of the reference audio (creates a Full-ICL profile)
+        /// Optional distinct continuation audio clip for VoxCPM2 combined profiles
+        #[arg(long)]
+        prompt_audio: Option<String>,
+
+        /// Optional transcript of the reference/prompt audio (creates an ICL / Ultimate profile)
         #[arg(long)]
         ref_text: Option<String>,
 
@@ -246,19 +288,35 @@ enum Commands {
         #[arg(long)]
         ref_file: Option<String>,
 
-        /// Output path for the saved voice profile (e.g. my_voice.json)
+        /// Output path for the saved voice profile (e.g. my_voice.vcp2 or my_voice.json)
         #[arg(long, short = 'o', default_value = "voice_profile.json")]
         output: String,
 
-        /// Optional model preset or GGUF filename
+        /// Optional model preset, filename, or GGUF path
         #[arg(long, short = 'm')]
         model: Option<String>,
+
+        /// Number of CPU threads to use (default: auto-detect physical cores)
+        #[arg(long, short = 'j', default_value_t = 0)]
+        threads: i32,
+
+        /// Never prompt interactively for model selection/download
+        #[arg(long)]
+        non_interactive: bool,
     },
-    /// Show system info, model presets, or pre-download GGUF models
+    /// Show system info, installed models, default model config, or download GGUF models
     Models {
-        /// Download models for a specific preset (bf16, q8, q4, 0.6b, fast, tiny)
+        /// Download models for a preset (e.g. voxcpm2-q4, voxcpm2-q8, q4, q8, bf16, 0.6b, tiny)
         #[arg(long, short = 'd')]
         download: Option<String>,
+
+        /// Set persistent default model in settings.json (preset name, filename, or path)
+        #[arg(long)]
+        set_default: Option<String>,
+
+        /// Clear persistent default model in settings.json (re-enables auto-discovery)
+        #[arg(long)]
+        clear_default: bool,
     },
 }
 
@@ -269,29 +327,39 @@ struct OwnedOptions {
     _ref_text: Option<CString>,
     _voice_profile: Option<CString>,
     _save_profile: Option<CString>,
+    _model_arch: CString,
+    _resolved_model_path: CString,
+    _download_url: CString,
+    _fallback_url: CString,
+    _prompt_audio: Option<CString>,
+    _style_prompt: Option<CString>,
     raw: VoiceCliOptions,
 }
 
 impl OwnedOptions {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         common: &CommonSynthArgs,
         output: &str,
+        resolved: &models::ResolvedModel,
         ref_text: Option<&str>,
         voice_profile: Option<&str>,
         save_profile: Option<&str>,
+        prompt_audio: Option<&str>,
+        style_prompt: Option<&str>,
     ) -> Self {
         let c_out = CString::new(output).expect("Invalid output path");
-        let c_model = common
-            .model
-            .as_deref()
-            .and_then(|s| CString::new(s).ok());
-        let c_lang = common
-            .lang
-            .as_deref()
-            .and_then(|s| CString::new(s).ok());
+        let c_model = common.model.as_deref().and_then(|s| CString::new(s).ok());
+        let c_lang = common.lang.as_deref().and_then(|s| CString::new(s).ok());
         let c_ref = ref_text.and_then(|s| CString::new(s).ok());
         let c_prof = voice_profile.and_then(|s| CString::new(s).ok());
         let c_save = save_profile.and_then(|s| CString::new(s).ok());
+        let c_arch = CString::new(resolved.arch.arch_tag()).expect("Invalid arch tag");
+        let c_path = CString::new(resolved.path.to_string_lossy().as_ref()).expect("Invalid resolved path");
+        let c_dl = CString::new(resolved.download_url.as_str()).unwrap_or_default();
+        let c_fb = CString::new(resolved.fallback_url.as_str()).unwrap_or_default();
+        let c_pa = prompt_audio.and_then(|s| CString::new(s).ok());
+        let c_sp = style_prompt.filter(|s| !s.trim().is_empty()).and_then(|s| CString::new(s).ok());
 
         let raw = VoiceCliOptions {
             output_path: c_out.as_ptr(),
@@ -311,6 +379,16 @@ impl OwnedOptions {
             ref_text: c_ref.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
             voice_profile: c_prof.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
             save_profile: c_save.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            model_arch: c_arch.as_ptr(),
+            resolved_model_path: c_path.as_ptr(),
+            download_url: c_dl.as_ptr(),
+            fallback_url: c_fb.as_ptr(),
+            prompt_audio: c_pa.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            style_prompt: c_sp.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            cfg_scale: common.cfg_scale,
+            diffusion_steps: common.steps,
+            seed: common.seed,
+            no_retry: if common.no_retry { 1 } else { 0 },
         };
 
         Self {
@@ -320,6 +398,12 @@ impl OwnedOptions {
             _ref_text: c_ref,
             _voice_profile: c_prof,
             _save_profile: c_save,
+            _model_arch: c_arch,
+            _resolved_model_path: c_path,
+            _download_url: c_dl,
+            _fallback_url: c_fb,
+            _prompt_audio: c_pa,
+            _style_prompt: c_sp,
             raw,
         }
     }
@@ -787,6 +871,20 @@ fn should_use_chunking(common: &CommonSynthArgs, text: &str) -> bool {
     text.chars().count() > 800
 }
 
+fn resolve_model_or_exit(
+    explicit_model: Option<&str>,
+    cmd: models::CommandKind,
+    non_interactive: bool,
+) -> models::ResolvedModel {
+    match models::resolve_model_for_command(explicit_model, cmd, non_interactive) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("[-] Error: {}", err.message);
+            std::process::exit(err.code);
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -823,7 +921,21 @@ fn main() {
                 }
             };
             let input_text = preprocess_text(&raw_text, common.clean_markdown);
-            let opts = OwnedOptions::new(&common, &output, None, None, None);
+
+            let resolved = resolve_model_or_exit(
+                common.model.as_deref(),
+                models::CommandKind::Style,
+                common.non_interactive,
+            );
+            if matches!(resolved.arch, models::ModelArch::Qwen3Tts(_)) && prompt.trim().is_empty() {
+                eprintln!(
+                    "[-] Error: Qwen3-TTS VoiceDesign requires an acoustic style prompt via '-p/--prompt'.\n    \
+                     Hint: Pass '-p \"gender: Male. pitch: Low.\"' or select a VoxCPM2 model for unprompted synthesis."
+                );
+                std::process::exit(1);
+            }
+
+            let opts = OwnedOptions::new(&common, &output, &resolved, None, None, None, None, Some(&prompt));
             let c_prompt = CString::new(prompt).expect("Invalid prompt string");
 
             if should_use_chunking(&common, &input_text) {
@@ -863,8 +975,10 @@ fn main() {
         Commands::Clone {
             common,
             audio_in,
+            prompt_audio,
             ref_text,
             ref_file,
+            prompt,
             voice_profile,
             save_profile,
             output,
@@ -874,9 +988,9 @@ fn main() {
                 std::process::exit(1);
             }
 
-            if audio_in.is_none() && voice_profile.is_none() {
+            if audio_in.is_none() && prompt_audio.is_none() && voice_profile.is_none() {
                 eprintln!(
-                    "[-] Error: Please provide either --audio-in <AUDIO_FILE> or --voice-profile <PROFILE_FILE>."
+                    "[-] Error: Please provide --audio-in <AUDIO_FILE>, --prompt-audio <AUDIO_FILE>, or --voice-profile <PROFILE_FILE>."
                 );
                 std::process::exit(1);
             }
@@ -887,7 +1001,12 @@ fn main() {
                     std::process::exit(1);
                 }
             }
-
+            if let Some(ref pa) = prompt_audio {
+                if !Path::new(pa).exists() {
+                    eprintln!("[-] Error: Prompt continuation audio file '{}' does not exist.", pa);
+                    std::process::exit(1);
+                }
+            }
             if let Some(ref prof) = voice_profile {
                 if !Path::new(prof).exists() {
                     eprintln!("[-] Error: Voice profile file '{}' does not exist.", prof);
@@ -916,12 +1035,28 @@ fn main() {
             };
             let input_text = preprocess_text(&raw_text, common.clean_markdown);
 
+            let resolved = resolve_model_or_exit(
+                common.model.as_deref(),
+                models::CommandKind::Clone,
+                common.non_interactive,
+            );
+            if matches!(resolved.arch, models::ModelArch::Qwen3Tts(_)) && !prompt.trim().is_empty() {
+                eprintln!("[!] Note: '--prompt' style control on 'clone' is only applied by VoxCPM2 models; ignoring for Qwen3-TTS.");
+            }
+            if matches!(resolved.arch, models::ModelArch::Qwen3Tts(_)) && prompt_audio.is_some() {
+                eprintln!("[-] Error: '--prompt-audio' is only supported on VoxCPM2 models.");
+                std::process::exit(1);
+            }
+
             let opts = OwnedOptions::new(
                 &common,
                 &output,
+                &resolved,
                 resolved_ref_text.as_deref(),
                 voice_profile.as_deref(),
                 save_profile.as_deref(),
+                prompt_audio.as_deref(),
+                Some(&prompt),
             );
             let c_audio = CString::new(audio_in.unwrap_or_default()).expect("Invalid audio path");
 
@@ -966,7 +1101,39 @@ fn main() {
             prompt,
             output,
         } => {
-            let opts = OwnedOptions::new(&common, &output, None, None, None);
+            if !list_speakers {
+                if let Err(err) = validate_speed(common.speed) {
+                    eprintln!("[-] Error: {}", err);
+                    std::process::exit(1);
+                }
+            }
+
+            let raw_text_opt = if list_speakers {
+                None
+            } else {
+                match resolve_input_text_with_stdin(
+                    common.text.clone(),
+                    common.file.clone(),
+                    common.stdin,
+                ) {
+                    Ok(t) => Some(t),
+                    Err(err) => {
+                        eprintln!("[-] Error: {}", err);
+                        std::process::exit(1);
+                    }
+                }
+            };
+
+            let resolved = resolve_model_or_exit(
+                common.model.as_deref(),
+                models::CommandKind::Speak {
+                    explicit_speaker: speaker.is_some(),
+                    list_speakers,
+                },
+                common.non_interactive,
+            );
+
+            let opts = OwnedOptions::new(&common, &output, &resolved, None, None, None, None, Some(&prompt));
             let c_prompt = CString::new(prompt).expect("Invalid prompt");
 
             if list_speakers {
@@ -974,24 +1141,13 @@ fn main() {
                 let c_spk = CString::new("list").unwrap();
                 unsafe { c_generate_speak_ex(c_text.as_ptr(), c_spk.as_ptr(), c_prompt.as_ptr(), &opts.raw) }
             } else {
-                if let Err(err) = validate_speed(common.speed) {
-                    eprintln!("[-] Error: {}", err);
-                    std::process::exit(1);
-                }
-
-                let raw_text = match resolve_input_text_with_stdin(
-                    common.text.clone(),
-                    common.file.clone(),
-                    common.stdin,
-                ) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        eprintln!("[-] Error: {}", err);
-                        std::process::exit(1);
-                    }
+                let input_text = preprocess_text(raw_text_opt.as_deref().unwrap_or(""), common.clean_markdown);
+                let eff_speaker = match (&speaker, resolved.arch) {
+                    (Some(s), _) => s.as_str(),
+                    (None, models::ModelArch::Qwen3Tts(_)) => "Vivian",
+                    (None, models::ModelArch::VoxCpm2) => "",
                 };
-                let input_text = preprocess_text(&raw_text, common.clean_markdown);
-                let c_spk = CString::new(speaker).expect("Invalid speaker");
+                let c_spk = CString::new(eff_speaker).expect("Invalid speaker");
 
                 if should_use_chunking(&common, &input_text) {
                     let chunks = split_into_chunks(&input_text, common.chunk_size);
@@ -1041,14 +1197,23 @@ fn main() {
         }
         Commands::Profile {
             audio_in,
+            prompt_audio,
             ref_text,
             ref_file,
             output,
             model,
+            threads,
+            non_interactive,
         } => {
             if !Path::new(&audio_in).exists() {
                 eprintln!("[-] Error: Reference audio file '{}' does not exist.", audio_in);
                 std::process::exit(1);
+            }
+            if let Some(ref pa) = prompt_audio {
+                if !Path::new(pa).exists() {
+                    eprintln!("[-] Error: Prompt continuation audio file '{}' does not exist.", pa);
+                    std::process::exit(1);
+                }
             }
             let resolved_ref = match resolve_ref_text(ref_text, ref_file) {
                 Ok(rt) => rt,
@@ -1057,29 +1222,72 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+
+            let resolved = resolve_model_or_exit(
+                model.as_deref(),
+                models::CommandKind::Profile,
+                non_interactive,
+            );
+            if matches!(resolved.arch, models::ModelArch::Qwen3Tts(_)) && prompt_audio.is_some() {
+                eprintln!("[-] Error: '--prompt-audio' is only supported on VoxCPM2 models.");
+                std::process::exit(1);
+            }
+
+            let dummy_common = CommonSynthArgs {
+                text: None,
+                file: None,
+                stdin: false,
+                speed: 1.0,
+                chunk: false,
+                no_chunk: false,
+                chunk_size: 600,
+                lang: None,
+                model,
+                threads,
+                temperature: -1.0,
+                top_p: 0.0,
+                top_k: -1,
+                repetition_penalty: 0.0,
+                max_tokens: 0,
+                cfg_scale: 0.0,
+                steps: 0,
+                seed: -1,
+                no_retry: false,
+                non_interactive,
+                stream: false,
+                stream_chunk_sec: 1.0,
+                normalize: false,
+                play: false,
+                clean_markdown: false,
+            };
+            let opts = OwnedOptions::new(
+                &dummy_common,
+                &output,
+                &resolved,
+                resolved_ref.as_deref(),
+                None,
+                None,
+                prompt_audio.as_deref(),
+                None,
+            );
             let c_audio = CString::new(audio_in).expect("Invalid audio path");
             let c_out = CString::new(output).expect("Invalid output path");
             let c_ref = resolved_ref.and_then(|s| CString::new(s).ok());
-            let c_model = model.and_then(|s| CString::new(s).ok());
 
             unsafe {
-                c_extract_profile(
+                c_extract_profile_ex(
                     c_audio.as_ptr(),
                     c_ref.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
                     c_out.as_ptr(),
-                    c_model.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                    &opts.raw,
                 )
             }
         }
-        Commands::Models { download } => {
-            unsafe { c_print_system_info() };
-            if let Some(preset) = download {
-                let c_preset = CString::new(preset).expect("Invalid preset");
-                unsafe { c_download_models(c_preset.as_ptr()) }
-            } else {
-                0
-            }
-        }
+        Commands::Models {
+            download,
+            set_default,
+            clear_default,
+        } => models::handle_models_command(download, set_default, clear_default),
     };
 
     if exit_code != 0 {

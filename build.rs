@@ -592,11 +592,52 @@ fn main() {
         (b_dir, ggml_src, None)
     };
 
+    // Compile native VoxCPM2 C++17 GGML engine into static library `voxcpm2`
+    let voxcpm2_dir = project_dir.join("engine").join("voxcpm2");
+    let voxcpm2_sources = [
+        "voxcpm2_tokenizer.cpp",
+        "voxcpm2_gguf.cpp",
+        "voxcpm2_transformer.cpp",
+        "voxcpm2_audiovae.cpp",
+        "voxcpm2_audio_io.cpp",
+        "voxcpm2_c.cpp",
+    ];
+    let mut vox_builder = cc::Build::new();
+    vox_builder
+        .cpp(true)
+        .std("c++17")
+        .cargo_metadata(false)
+        .include(&voxcpm2_dir)
+        .include(ext_dir.join("src"))
+        .include(ext_dir.join("ggml").join("include"))
+        .opt_level(3);
+    for src in &voxcpm2_sources {
+        let p = voxcpm2_dir.join(src);
+        println!("cargo:rerun-if-changed={}", p.display());
+        vox_builder.file(p);
+    }
+    for hdr in ["voxcpm2_c.h", "voxcpm2_internal.h", "voxcpm2_json.h"] {
+        println!("cargo:rerun-if-changed={}", voxcpm2_dir.join(hdr).display());
+    }
+    let vox_compiler = vox_builder.get_compiler();
+    if vox_compiler.is_like_gnu() || vox_compiler.is_like_clang() {
+        vox_builder.flag_if_supported("-O3");
+        vox_builder.flag_if_supported("-funroll-loops");
+        if native_opt {
+            vox_builder.flag_if_supported("-march=native");
+        } else if target_arch == "x86_64" {
+            vox_builder.flag_if_supported("-march=x86-64");
+            vox_builder.flag_if_supported("-mtune=generic");
+        }
+    }
+    vox_builder.compile("voxcpm2");
+
     // Compile src/model.c with portable architecture flags by default
     let mut c_builder = cc::Build::new();
     c_builder
         .file("src/model.c")
         .include(ext_dir.join("src"))
+        .include(&voxcpm2_dir)
         .include(ext_dir.join("ggml").join("include"))
         .opt_level(3);
 
@@ -643,7 +684,8 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", vdir.display());
     }
 
-    // Link all static Qwen3-TTS and GGML libraries in strict topological dependency order
+    // Link all static VoxCPM2, Qwen3-TTS, and GGML libraries in strict topological dependency order
+    println!("cargo:rustc-link-lib=static=voxcpm2");
     println!("cargo:rustc-link-lib=static=qwen3_tts");
     println!("cargo:rustc-link-lib=static=text_tokenizer");
     println!("cargo:rustc-link-lib=static=tts_transformer");

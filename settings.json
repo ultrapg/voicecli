@@ -1,4 +1,5 @@
 {
+  "default_model": "",
   "model_name_style": "qwen-talker-1.7b-voicedesign-BF16.gguf",
   "model_name_clone": "qwen-talker-1.7b-base-BF16.gguf",
   "model_name_speak": "qwen-talker-1.7b-customvoice-BF16.gguf",

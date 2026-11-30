@@ -12,6 +12,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 #include "qwen3_tts_c.h"
+#include "voxcpm2_c.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -55,6 +56,16 @@ typedef struct {
     const char* ref_text;
     const char* voice_profile;
     const char* save_profile;
+    const char* model_arch;
+    const char* resolved_model_path;
+    const char* download_url;
+    const char* fallback_url;
+    const char* prompt_audio;
+    const char* style_prompt;
+    float cfg_scale;
+    int32_t diffusion_steps;
+    int64_t seed;
+    int32_t no_retry;
 } voicecli_options_t;
 
 // Fast monotonic nanosecond clock (userspace vDSO on Linux, zero kernel syscalls)
@@ -204,8 +215,26 @@ static int estimate_speech_codec_frames(const char* text, float rate_scale) {
 
 static double g_measured_voc_sec_per_frame = 0.0;
 
+static bool is_voxcpm2_model_name(const char* name) {
+    if (!name) return false;
+    for (const char* p = name; *p; p++) {
+        if ((tolower((unsigned char)p[0]) == 'v') &&
+            (tolower((unsigned char)p[1]) == 'o') &&
+            (tolower((unsigned char)p[2]) == 'x') &&
+            (tolower((unsigned char)p[3]) == 'c') &&
+            (tolower((unsigned char)p[4]) == 'p') &&
+            (tolower((unsigned char)p[5]) == 'm')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static double estimate_vocode_to_gen_ratio(const char* model_name) {
     if (!model_name) return 0.50;
+    if (is_voxcpm2_model_name(model_name)) {
+        return 0.14;
+    }
     const bool is_06b = (strstr(model_name, "0.6b") != NULL || strstr(model_name, "0.6B") != NULL);
     const bool is_q4  = (strstr(model_name, "Q4") != NULL || strstr(model_name, "q4") != NULL);
     const bool is_q8  = (strstr(model_name, "Q8") != NULL || strstr(model_name, "q8") != NULL);
@@ -233,6 +262,8 @@ typedef struct {
     double last_pct;
     double vocode_start_pct;
     double vocode_to_gen_ratio;
+    double gen_fps;
+    double voc_fps;
     uint32_t spin_step;
 } tts_progress_t;
 
@@ -240,8 +271,19 @@ static void init_tts_progress(tts_progress_t* prog, const char* text, float rate
     memset(prog, 0, sizeof(*prog));
     prog->is_tty = isatty(fileno(stderr));
     prog->is_streaming = is_streaming;
-    prog->raw_estimated_frames = estimate_speech_codec_frames(text, 1.0f);
-    prog->estimated_frames = estimate_speech_codec_frames(text, rate_scale);
+    const bool is_vox = is_voxcpm2_model_name(model_name);
+    prog->gen_fps = is_vox ? 6.25 : 12.5;
+    prog->voc_fps = is_vox ? 25.0 : 12.5;
+    int raw_est = estimate_speech_codec_frames(text, 1.0f);
+    int scaled_est = estimate_speech_codec_frames(text, rate_scale);
+    if (is_vox) {
+        raw_est = raw_est / 2;
+        scaled_est = scaled_est / 2;
+        if (raw_est < 4) raw_est = 4;
+        if (scaled_est < 4) scaled_est = 4;
+    }
+    prog->raw_estimated_frames = raw_est;
+    prog->estimated_frames = scaled_est;
     prog->vocode_to_gen_ratio = estimate_vocode_to_gen_ratio(model_name);
     prog->start_ns = monotonic_now_ns();
 }
@@ -263,18 +305,20 @@ static void render_progress_bar(char* bar, int bar_width, double pct) {
 static void on_phase_progress(int32_t phase, int32_t current, int32_t total, void* user_data) {
     tts_progress_t* prog = (tts_progress_t*)user_data;
     if (!prog) return;
+    const double gen_fps = prog->gen_fps > 1.0 ? prog->gen_fps : 12.5;
+    const double voc_fps = prog->voc_fps > 1.0 ? prog->voc_fps : 12.5;
 
     if (!prog->is_tty) {
         if (phase == QWEN3_TTS_PHASE_GENERATE) {
             prog->last_tokens = current;
             if (current == 1 || current % 25 == 0) {
-                float audio_sec = (float)current / 12.5f;
+                float audio_sec = (float)((double)current / gen_fps);
                 fprintf(stderr, "[*] Synthesizing: %d frames (~%.1fs)...\n", current, audio_sec);
                 fflush(stderr);
             }
         } else if (phase == QWEN3_TTS_PHASE_VOCODE && current == 0 && total > 0) {
             prog->actual_total_frames = total;
-            fprintf(stderr, "[*] Vocoding %d frames (%.1fs audio)...\n", total, (float)total / 12.5f);
+            fprintf(stderr, "[*] Vocoding %d frames (%.1fs audio)...\n", total, (float)((double)total / voc_fps));
             fflush(stderr);
         } else if (phase == QWEN3_TTS_PHASE_DONE && total > 0) {
             prog->actual_total_frames = total;
@@ -329,7 +373,7 @@ static void on_phase_progress(int32_t phase, int32_t current, int32_t total, voi
         const double span_hi = streaming
             ? 99.0
             : (span_lo + 96.0 * (1.0 / (1.0 + voc_ratio)));
-        const double est = (double)(prog->estimated_frames > 8 ? prog->estimated_frames : 8);
+        const double est = (double)(prog->estimated_frames > 4 ? prog->estimated_frames : 4);
         const double r = (double)current / est;
 
         // C1-smooth monotonic curve: linear up to 82% of estimate, smooth rational asymptote beyond
@@ -342,7 +386,7 @@ static void on_phase_progress(int32_t phase, int32_t current, int32_t total, voi
         prog->last_pct = pct;
 
         render_progress_bar(bar, BAR_WIDTH, pct);
-        const double audio_sec = (double)current / 12.5;
+        const double audio_sec = (double)current / gen_fps;
         const double wall_sec = (double)(now_ns - prog->start_ns) * 1e-9;
         const double rtf = wall_sec > 0.05 ? (audio_sec / wall_sec) : 0.0;
 
@@ -382,8 +426,8 @@ static void on_phase_progress(int32_t phase, int32_t current, int32_t total, voi
         prog->last_pct = pct;
 
         render_progress_bar(bar, BAR_WIDTH, pct);
-        const double done_sec = (double)current / 12.5;
-        const double total_sec = (double)(total > 0 ? total : current) / 12.5;
+        const double done_sec = (double)current / voc_fps;
+        const double total_sec = (double)(total > 0 ? total : current) / voc_fps;
 
         if (current >= 4 && total > current && (now_ns - prog->vocode_start_ns) > 50000000LL) {
             const double voc_dt = (double)(now_ns - prog->vocode_start_ns) * 1e-9;
@@ -402,7 +446,7 @@ static void on_phase_progress(int32_t phase, int32_t current, int32_t total, voi
         if (total > 0) prog->actual_total_frames = total;
         if (prog->vocode_start_ns > 0 && prog->actual_total_frames >= 8) {
             const double voc_sec = (double)(now_ns - prog->vocode_start_ns) * 1e-9;
-            const double obs_spf = voc_sec / (double)prog->actual_total_frames;
+            const double obs_spf = (voc_sec / (double)prog->actual_total_frames) * (voc_fps / gen_fps);
             if (obs_spf > 0.001 && obs_spf < 2.0) {
                 g_measured_voc_sec_per_frame = (g_measured_voc_sec_per_frame > 0.001)
                     ? (0.65 * g_measured_voc_sec_per_frame + 0.35 * obs_spf)
@@ -411,7 +455,7 @@ static void on_phase_progress(int32_t phase, int32_t current, int32_t total, voi
         }
         prog->last_pct = 100.0;
         render_progress_bar(bar, BAR_WIDTH, 100.0);
-        const double total_sec = (double)(total > 0 ? total : prog->last_tokens) / 12.5;
+        const double total_sec = (total > 0) ? ((double)total / voc_fps) : ((double)prog->last_tokens / gen_fps);
         fprintf(stderr, "\r\033[K[*] Synthesizing [✓] [%s] 100%% | Done (%.1fs)",
                 bar, total_sec);
         fflush(stderr);
@@ -604,6 +648,26 @@ static void resolve_model_preset(const char *mode, const char *override_str, cha
             return;
         }
 
+        // VoxCPM2 presets
+        if (strstr(lower, "voxcpm") != NULL) {
+            if (strstr(lower, "bf16") != NULL) {
+                snprintf(out, out_size, "voxcpm2-BF16.gguf");
+            } else if (strstr(lower, "f16") != NULL) {
+                snprintf(out, out_size, "voxcpm2-F16.gguf");
+            } else if (strstr(lower, "q8") != NULL) {
+                snprintf(out, out_size, "voxcpm2-Q8_0.gguf");
+            } else if (strstr(lower, "q6") != NULL) {
+                snprintf(out, out_size, "voxcpm2-Q6_K.gguf");
+            } else if (strstr(lower, "q5") != NULL) {
+                snprintf(out, out_size, "voxcpm2-Q5_K.gguf");
+            } else if (strstr(lower, "q3") != NULL || strstr(lower, "tiny") != NULL) {
+                snprintf(out, out_size, "voxcpm2-Q3_K.gguf");
+            } else {
+                snprintf(out, out_size, "voxcpm2-Q4_K.gguf");
+            }
+            return;
+        }
+
         const char *size_part = "1.7b";
         if (strstr(lower, "0.6b") != NULL ||
             strcmp(lower, "fast") == 0 ||
@@ -641,6 +705,11 @@ static void resolve_model_preset(const char *mode, const char *override_str, cha
     }
 }
 
+static int file_exists(const char *path) {
+    struct stat st;
+    return (stat(path, &st) == 0 && (st.st_mode & S_IFREG));
+}
+
 static const char* resolve_model_dir(void) {
     static char model_dir[4096];
     const char* custom_model_dir = getenv("VOICECLI_MODEL_DIR");
@@ -673,15 +742,45 @@ static const char* resolve_model_dir(void) {
             return model_dir;
         }
 
-        strncpy(model_dir, base_dir, sizeof(model_dir) - 1);
-        model_dir[sizeof(model_dir) - 1] = '\0';
+        // Running from a Rust build tree (target/release or target/debug): default to <repo_root>/models
+        char parent_cargo[4096];
+        snprintf(parent_cargo, sizeof(parent_cargo), "%s%c..%c..%cCargo.toml", base_dir, PATH_SEP, PATH_SEP, PATH_SEP);
+        if (file_exists(parent_cargo)) {
+            strncpy(model_dir, parent_models, sizeof(model_dir) - 1);
+            model_dir[sizeof(model_dir) - 1] = '\0';
+            return model_dir;
+        }
+
+        if (file_exists("Cargo.toml")) {
+            return "models";
+        }
+
+        // Portable bundle layout: store downloads in <base_dir>/models (unless legacy settings/models sit beside exe)
+        snprintf(model_dir, sizeof(model_dir), "%s%cmodels", base_dir, PATH_SEP);
         return model_dir;
     }
 
-    return ".";
+    if (file_exists("Cargo.toml")) {
+        return "models";
+    }
+
+    return "models";
 }
 
-static int ensure_file_exists(const char *dir, const char *filename) {
+static int download_via_curl(const char* url, const char* part_path) {
+    char dl_cmd[8500];
+    snprintf(dl_cmd, sizeof(dl_cmd),
+        "curl -f -L --progress-bar --retry 3 --retry-delay 2 -C - \"%s\" -o \"%s\"",
+        url, part_path);
+    return system(dl_cmd);
+}
+
+static int ensure_file_exists_from_url(
+    const char *dir,
+    const char *filename,
+    const char *primary_url,
+    const char *fallback_url
+) {
     ensure_dir_exists(dir);
     char filepath[4096];
     snprintf(filepath, sizeof(filepath), "%s%c%s", dir, PATH_SEP, filename);
@@ -689,33 +788,74 @@ static int ensure_file_exists(const char *dir, const char *filename) {
     if (stat(filepath, &st) == 0 && st.st_size > 1000000) {
         return 0;
     }
-    char local_check[4096];
-    snprintf(local_check, sizeof(local_check), "models%c%s", PATH_SEP, filename);
-    if (stat(local_check, &st) == 0 && st.st_size > 1000000) {
-        return 0;
+
+    const char* custom_dir = getenv("VOICECLI_MODEL_DIR");
+    const bool isolated_dir = (custom_dir && custom_dir[0] != '\0');
+    if (!isolated_dir) {
+        char local_check[4096];
+        snprintf(local_check, sizeof(local_check), "models%c%s", PATH_SEP, filename);
+        if (stat(local_check, &st) == 0 && st.st_size > 1000000) {
+            return 0;
+        }
+        if (stat(filename, &st) == 0 && st.st_size > 1000000) {
+            return 0;
+        }
     }
-    if (stat(filename, &st) == 0 && st.st_size > 1000000) {
-        return 0;
+
+    char default_url[4096];
+    const char* url = (primary_url && primary_url[0] != '\0') ? primary_url : NULL;
+    if (!url) {
+        snprintf(default_url, sizeof(default_url),
+            "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/%s", filename);
+        url = default_url;
     }
 
     fprintf(stderr, "[*] Auto-Setup: Model '%s' not found locally.\n", filename);
-    fprintf(stderr, "[*] Downloading from Hugging Face (Serveurperso/Qwen3-TTS-GGUF)...\n");
+    fprintf(stderr, "[*] Downloading '%s' from %s ...\n", filename, url);
     char part_path[4112];
     snprintf(part_path, sizeof(part_path), "%s.part", filepath);
-    char dl_cmd[8192];
-    snprintf(dl_cmd, sizeof(dl_cmd),
-        "curl -f -L --progress-bar --retry 3 --retry-delay 2 -C - \"https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/%s\" -o \"%s\"",
-        filename, part_path);
-    if (system(dl_cmd) != 0) {
+
+    int dl_rc = download_via_curl(url, part_path);
+    bool valid_part = (dl_rc == 0 && stat(part_path, &st) == 0 && st.st_size > 1000000);
+
+    if (!valid_part && fallback_url && fallback_url[0] != '\0') {
+        fprintf(stderr, "[!] Primary download failed; trying mirror: %s ...\n", fallback_url);
+        remove(part_path);
+        dl_rc = download_via_curl(fallback_url, part_path);
+        valid_part = (dl_rc == 0 && stat(part_path, &st) == 0 && st.st_size > 1000000);
+    }
+
+    if (!valid_part) {
+        if (stat(part_path, &st) == 0 && st.st_size <= 100000) {
+            remove(part_path);
+        }
         fprintf(stderr, "[-] Error: Failed to download '%s'. Please check your internet connection.\n", filename);
         return -1;
     }
+
     if (rename(part_path, filepath) != 0) {
         fprintf(stderr, "[-] Error: Failed to finalize downloaded model '%s': %s\n", filepath, strerror(errno));
         return -1;
     }
     fprintf(stderr, "[+] Download of '%s' completed successfully!\n", filename);
     return 0;
+}
+
+static int ensure_file_exists(const char *dir, const char *filename) {
+    return ensure_file_exists_from_url(dir, filename, NULL, NULL);
+}
+
+int c_download_model_file(const char* filename, const char* primary_url, const char* fallback_url) {
+    if (!filename || filename[0] == '\0') return 1;
+    const char* model_dir = resolve_model_dir();
+    return ensure_file_exists_from_url(model_dir, filename, primary_url, fallback_url) == 0 ? 0 : 1;
+}
+
+void c_resolve_model_dir(char* out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    const char* dir = resolve_model_dir();
+    strncpy(out, dir ? dir : ".", out_size - 1);
+    out[out_size - 1] = '\0';
 }
 
 static void apply_peak_normalization(float *samples, size_t num_samples) {
@@ -834,9 +974,10 @@ static void play_audio_file(const char *filepath) {
     }
 }
 
-static char* prepare_reference_audio(const char *audio_path, int *is_temp) {
+static char* prepare_reference_audio_sr(const char *audio_path, int target_sr, int *is_temp) {
+    static int s_temp_seq = 0;
     *is_temp = 0;
-    if (!audio_path) return NULL;
+    if (!audio_path || audio_path[0] == '\0') return NULL;
 
     // Check if the file is already a valid RIFF WAVE file
     FILE *f = fopen(audio_path, "rb");
@@ -850,17 +991,19 @@ static char* prepare_reference_audio(const char *audio_path, int *is_temp) {
     }
 
     // Not a standard RIFF WAVE file (e.g. MP3, FLAC, OGG, M4A) — auto-convert via ffmpeg
-    fprintf(stderr, "[*] Reference audio '%s' is not a raw WAV file; auto-converting to 24kHz mono WAV via ffmpeg...\n", audio_path);
+    fprintf(stderr, "[*] Reference audio '%s' is not a raw WAV file; auto-converting to %dkHz mono WAV via ffmpeg...\n",
+            audio_path, target_sr / 1000);
     char temp_wav[4096];
+    const int seq = ++s_temp_seq;
 #ifdef _WIN32
-    snprintf(temp_wav, sizeof(temp_wav), "voicecli_ref_temp_%d.wav", (int)getpid());
+    snprintf(temp_wav, sizeof(temp_wav), "voicecli_ref_temp_%d_%d.wav", (int)getpid(), seq);
 #else
-    snprintf(temp_wav, sizeof(temp_wav), "/tmp/voicecli_ref_%d.wav", (int)getpid());
+    snprintf(temp_wav, sizeof(temp_wav), "/tmp/voicecli_ref_%d_%d.wav", (int)getpid(), seq);
 #endif
     char cmd[8192];
     snprintf(cmd, sizeof(cmd),
-        "ffmpeg -y -v error -i \"%s\" -ar 24000 -ac 1 -c:a pcm_s16le \"%s\"",
-        audio_path, temp_wav);
+        "ffmpeg -y -v error -i \"%s\" -ar %d -ac 1 -c:a pcm_s16le \"%s\"",
+        audio_path, target_sr, temp_wav);
     if (system(cmd) == 0) {
         *is_temp = 1;
         return strdup(temp_wav);
@@ -868,6 +1011,10 @@ static char* prepare_reference_audio(const char *audio_path, int *is_temp) {
 
     fprintf(stderr, "[-] Warning: ffmpeg conversion failed; attempting direct load of '%s'.\n", audio_path);
     return strdup(audio_path);
+}
+
+static char* prepare_reference_audio(const char *audio_path, int *is_temp) {
+    return prepare_reference_audio_sr(audio_path, 24000, is_temp);
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -1234,6 +1381,256 @@ static int32_t on_audio_stream_chunk(const qwen3_tts_audio_chunk_t* chunk, void*
     return 1; // continue streaming
 }
 
+static int32_t on_voxcpm2_stream_chunk(const float* samples, int32_t n_samples, int32_t sample_rate, void* user_data) {
+    (void)samples;
+    (void)sample_rate;
+    stream_ctx_t* sc = (stream_ctx_t*)user_data;
+    if (sc && n_samples > 0) {
+        sc->chunks_emitted++;
+        sc->total_samples += n_samples;
+    }
+    return 1;
+}
+
+static const char* path_basename(const char* p) {
+    if (!p) return "";
+    const char* slash = strrchr(p, '/');
+    const char* bslash = strrchr(p, '\\');
+    const char* sep = (slash && bslash) ? (slash > bslash ? slash : bslash) : (slash ? slash : bslash);
+    return sep ? (sep + 1) : p;
+}
+
+static void resolve_qwen3_dir_and_name(
+    const char* mode,
+    const voicecli_options_t* opts,
+    char* out_dir,
+    size_t dir_sz,
+    char* out_name,
+    size_t name_sz
+) {
+    char fallback_name[256];
+    resolve_model_preset(mode, opts ? opts->model_override : NULL, fallback_name, sizeof(fallback_name));
+    const char* default_dir = resolve_model_dir();
+
+    if (opts && opts->resolved_model_path && opts->resolved_model_path[0] != '\0') {
+        const char* p = opts->resolved_model_path;
+        const char* slash = strrchr(p, '/');
+        const char* bslash = strrchr(p, '\\');
+        const char* sep = (slash && bslash) ? (slash > bslash ? slash : bslash) : (slash ? slash : bslash);
+        if (sep) {
+            size_t dlen = (size_t)(sep - p);
+            if (dlen == 0) {
+                snprintf(out_dir, dir_sz, "/");
+            } else {
+                if (dlen >= dir_sz) dlen = dir_sz - 1;
+                memcpy(out_dir, p, dlen);
+                out_dir[dlen] = '\0';
+            }
+            strncpy(out_name, sep + 1, name_sz - 1);
+            out_name[name_sz - 1] = '\0';
+            return;
+        }
+        strncpy(out_dir, default_dir, dir_sz - 1);
+        out_dir[dir_sz - 1] = '\0';
+        strncpy(out_name, p, name_sz - 1);
+        out_name[name_sz - 1] = '\0';
+        return;
+    }
+
+    strncpy(out_dir, default_dir, dir_sz - 1);
+    out_dir[dir_sz - 1] = '\0';
+    strncpy(out_name, fallback_name, name_sz - 1);
+    out_name[name_sz - 1] = '\0';
+}
+
+static int is_voxcpm2_request(const voicecli_options_t* opts, const char* model_name) {
+    if (opts && opts->model_arch && opts->model_arch[0] != '\0') {
+        if (strcmp(opts->model_arch, "voxcpm2") == 0) return 1;
+        if (strcmp(opts->model_arch, "qwen3") == 0 || strcmp(opts->model_arch, "qwen3_tts") == 0) return 0;
+    }
+    if (opts && opts->resolved_model_path && opts->resolved_model_path[0] != '\0') {
+        if (voxcpm2_peek_model_arch(opts->resolved_model_path) == 1) return 1;
+        if (is_voxcpm2_model_name(opts->resolved_model_path)) return 1;
+    }
+    if (model_name && is_voxcpm2_model_name(model_name)) return 1;
+    return 0;
+}
+
+static int resolve_voxcpm2_model_path(
+    const voicecli_options_t* opts,
+    const char* fallback_name,
+    char* out_path,
+    size_t out_sz,
+    char* out_label,
+    size_t label_sz
+) {
+    char dir_buf[3584];
+    char file_buf[448];
+    const char* default_dir = resolve_model_dir();
+
+    if (opts && opts->resolved_model_path && opts->resolved_model_path[0] != '\0') {
+        const char* p = opts->resolved_model_path;
+        struct stat st;
+        if (stat(p, &st) == 0 && st.st_size > 1000000) {
+            strncpy(out_path, p, out_sz - 1);
+            out_path[out_sz - 1] = '\0';
+            strncpy(out_label, path_basename(p), label_sz - 1);
+            out_label[label_sz - 1] = '\0';
+            return 0;
+        }
+        const char* slash = strrchr(p, '/');
+        const char* bslash = strrchr(p, '\\');
+        const char* sep = (slash && bslash) ? (slash > bslash ? slash : bslash) : (slash ? slash : bslash);
+        if (sep) {
+            size_t dlen = (size_t)(sep - p);
+            if (dlen == 0) snprintf(dir_buf, sizeof(dir_buf), "/");
+            else {
+                if (dlen >= sizeof(dir_buf)) dlen = sizeof(dir_buf) - 1;
+                memcpy(dir_buf, p, dlen);
+                dir_buf[dlen] = '\0';
+            }
+            strncpy(file_buf, sep + 1, sizeof(file_buf) - 1);
+            file_buf[sizeof(file_buf) - 1] = '\0';
+        } else {
+            strncpy(dir_buf, default_dir, sizeof(dir_buf) - 1);
+            dir_buf[sizeof(dir_buf) - 1] = '\0';
+            strncpy(file_buf, p, sizeof(file_buf) - 1);
+            file_buf[sizeof(file_buf) - 1] = '\0';
+        }
+    } else {
+        strncpy(dir_buf, default_dir, sizeof(dir_buf) - 1);
+        dir_buf[sizeof(dir_buf) - 1] = '\0';
+        strncpy(file_buf, fallback_name ? fallback_name : "voxcpm2-Q4_K.gguf", sizeof(file_buf) - 1);
+        file_buf[sizeof(file_buf) - 1] = '\0';
+    }
+
+    const char* primary = (opts && opts->download_url && opts->download_url[0] != '\0')
+        ? opts->download_url
+        : NULL;
+    const char* fallback = (opts && opts->fallback_url && opts->fallback_url[0] != '\0')
+        ? opts->fallback_url
+        : NULL;
+
+    char default_vox_url[2048];
+    if (!primary) {
+        snprintf(default_vox_url, sizeof(default_vox_url),
+            "https://huggingface.co/NANI-Nithin/VoxCPM2-GGUF/resolve/main/%s", file_buf);
+        primary = default_vox_url;
+    }
+
+    if (ensure_file_exists_from_url(dir_buf, file_buf, primary, fallback) != 0) {
+        return 1;
+    }
+
+    snprintf(out_path, out_sz, "%s%c%s", dir_buf, PATH_SEP, file_buf);
+    strncpy(out_label, file_buf, label_sz - 1);
+    out_label[label_sz - 1] = '\0';
+    return 0;
+}
+
+static char* format_voxcpm2_styled_text(const char* style_prompt, const char* text) {
+    if (!text) return strdup("");
+    if (!style_prompt) return strdup(text);
+
+    const char* start = style_prompt;
+    while (*start && isspace((unsigned char)*start)) start++;
+    size_t len = strlen(start);
+    while (len > 0 && isspace((unsigned char)start[len - 1])) len--;
+    if (len == 0) return strdup(text);
+
+    bool has_parens = (len >= 2 && start[0] == '(' && start[len - 1] == ')');
+    size_t text_len = strlen(text);
+    size_t total = len + text_len + (has_parens ? 1 : 3);
+    char* out = (char*)malloc(total);
+    if (!out) return strdup(text);
+    if (has_parens) {
+        snprintf(out, total, "%.*s%s", (int)len, start, text);
+    } else {
+        snprintf(out, total, "(%.*s)%s", (int)len, start, text);
+    }
+    return out;
+}
+
+static voxcpm2_params_t build_voxcpm2_params(const voicecli_options_t* opts) {
+    voxcpm2_params_t p = voxcpm2_default_params();
+    if (opts) {
+        if (opts->threads > 0) p.n_threads = opts->threads;
+        if (opts->max_tokens > 0) p.max_patches = opts->max_tokens;
+        if (opts->cfg_scale > 0.0f) p.cfg_value = opts->cfg_scale;
+        if (opts->diffusion_steps > 0) p.inference_timesteps = opts->diffusion_steps;
+        if (opts->temperature > 0.0f) p.temperature = opts->temperature;
+        if (opts->seed >= 0) p.seed = opts->seed;
+        if (opts->no_retry) p.retry_badcase = 0;
+        if (opts->stream) p.streaming = 1;
+    }
+    return p;
+}
+
+static void prepare_voxcpm2_clone_inputs(
+    voxcpm2_context_t* ctx,
+    const char* ref_audio_raw,
+    const char* prompt_audio_raw,
+    const char* ref_text,
+    const voicecli_options_t* opts,
+    char** out_prep_ref,
+    int* out_is_temp_ref,
+    char** out_prep_prompt,
+    int* out_is_temp_prompt,
+    const char** out_eff_ref,
+    const char** out_eff_prompt,
+    const char** out_active_profile
+) {
+    *out_prep_ref = NULL;
+    *out_is_temp_ref = 0;
+    *out_prep_prompt = NULL;
+    *out_is_temp_prompt = 0;
+    *out_eff_ref = NULL;
+    *out_eff_prompt = NULL;
+    *out_active_profile = (opts && opts->voice_profile && opts->voice_profile[0] != '\0')
+        ? opts->voice_profile
+        : NULL;
+
+    if (*out_active_profile) {
+        fprintf(stderr, "[*] Using precomputed VoxCPM2 voice profile: %s\n", *out_active_profile);
+        return;
+    }
+
+    if (ref_audio_raw && ref_audio_raw[0] != '\0') {
+        *out_prep_ref = prepare_reference_audio_sr(ref_audio_raw, 16000, out_is_temp_ref);
+    }
+    if (prompt_audio_raw && prompt_audio_raw[0] != '\0') {
+        *out_prep_prompt = prepare_reference_audio_sr(prompt_audio_raw, 16000, out_is_temp_prompt);
+    }
+
+    const bool has_ref_text = (ref_text && ref_text[0] != '\0');
+    *out_eff_ref = *out_prep_ref;
+    if (*out_prep_prompt) {
+        *out_eff_prompt = *out_prep_prompt;
+    } else if (*out_prep_ref && has_ref_text) {
+        // Ultimate / Continuation cloning: pass same reference clip as both isolated ref and continuation
+        *out_eff_prompt = *out_prep_ref;
+    }
+
+    if (*out_eff_ref && *out_eff_prompt && has_ref_text) {
+        fprintf(stderr, "[*] VoxCPM2 Ultimate Cloning (ref + continuation audio + transcript)\n");
+    } else if (*out_eff_prompt && has_ref_text) {
+        fprintf(stderr, "[*] VoxCPM2 Continuation Cloning (prompt audio + transcript)\n");
+    } else if (*out_eff_ref) {
+        fprintf(stderr, "[*] VoxCPM2 Reference Cloning from: %s\n", ref_audio_raw);
+    }
+
+    if (ctx && opts && opts->save_profile && opts->save_profile[0] != '\0' && (*out_eff_ref || *out_eff_prompt)) {
+        fprintf(stderr, "[*] Extracting and saving VoxCPM2 voice profile to: %s\n", opts->save_profile);
+        if (voxcpm2_extract_profile(ctx, *out_eff_ref, *out_eff_prompt, ref_text, opts->save_profile)) {
+            *out_active_profile = opts->save_profile;
+            fprintf(stderr, "[+] VoxCPM2 voice profile saved to: %s\n", opts->save_profile);
+        } else {
+            fprintf(stderr, "[-] Warning: Failed saving VoxCPM2 voice profile (%s); synthesizing from audio directly.\n",
+                    voxcpm2_get_last_error(ctx));
+        }
+    }
+}
+
 static int finalize_and_save_audio(
     float* audio_data,
     int audio_len,
@@ -1289,20 +1686,310 @@ static int finalize_and_save_audio(
     return rc;
 }
 
+static void format_chunk_preview(const char* text, char* preview, size_t preview_size);
+
+static int voxcpm2_run_single(
+    const char* text,
+    const char* fallback_model_name,
+    const char* ref_audio,
+    const char* prompt_audio,
+    const char* ref_text,
+    const char* style_prompt,
+    const char* default_output_name,
+    const voicecli_options_t* opts
+) {
+    char model_path[4096];
+    char model_label[512];
+    if (resolve_voxcpm2_model_path(opts, fallback_model_name, model_path, sizeof(model_path), model_label, sizeof(model_label)) != 0) {
+        return 1;
+    }
+
+    fprintf(stderr, "[*] Loading VoxCPM2 model: %s ...\n", model_label);
+    fprintf(stderr, "[*] Target device: CPU (In-Process Native C++17 / GGML SIMD: %s)\n", voicecli_get_active_simd_name());
+
+    voxcpm2_context_t* ctx = voxcpm2_init();
+    if (!ctx) {
+        fprintf(stderr, "[-] Error: Failed to initialize native VoxCPM2 context\n");
+        return 1;
+    }
+
+    fprintf(stderr, "[*] Loading VoxCPM2 weights into memory...\n");
+    if (!voxcpm2_load_model(ctx, model_path)) {
+        fprintf(stderr, "[-] Error: Failed to load VoxCPM2 model '%s': %s\n",
+                model_path, voxcpm2_get_last_error(ctx));
+        voxcpm2_free(ctx);
+        return 1;
+    }
+    fprintf(stderr, "[+] VoxCPM2 model loaded successfully.\n");
+
+    char* prep_ref = NULL;
+    char* prep_prompt = NULL;
+    int is_temp_ref = 0;
+    int is_temp_prompt = 0;
+    const char* eff_ref = NULL;
+    const char* eff_prompt = NULL;
+    const char* active_profile = NULL;
+
+    prepare_voxcpm2_clone_inputs(
+        ctx, ref_audio, prompt_audio, ref_text, opts,
+        &prep_ref, &is_temp_ref, &prep_prompt, &is_temp_prompt,
+        &eff_ref, &eff_prompt, &active_profile
+    );
+
+    char* styled_text = format_voxcpm2_styled_text(style_prompt, text);
+    float speed = opts ? opts->speed : 1.0f;
+
+    fprintf(stderr, "[*] Generating 48kHz speech for text: \"%s\"\n", text);
+    if (style_prompt && style_prompt[0] != '\0') {
+        fprintf(stderr, "[*] Acoustic style prompt: \"%s\"\n", style_prompt);
+    }
+    if (fabsf(speed - 1.0f) >= 0.01f) {
+        fprintf(stderr, "[*] Speech speed multiplier: %.2fx\n", speed);
+    }
+
+    const int use_stream = (opts && opts->stream) ? 1 : 0;
+    tts_progress_t prog;
+    init_tts_progress(&prog, text, 1.0f, use_stream, model_label);
+    voxcpm2_set_phase_progress_callback(ctx, on_phase_progress, &prog);
+
+    voxcpm2_params_t params = build_voxcpm2_params(opts);
+    voxcpm2_result_t result;
+    if (use_stream) {
+        stream_ctx_t sctx = {0, 0};
+        result = voxcpm2_synthesize_streaming(
+            ctx, styled_text, eff_ref, eff_prompt, ref_text, active_profile,
+            params, on_voxcpm2_stream_chunk, &sctx
+        );
+    } else if (active_profile) {
+        result = voxcpm2_synthesize_with_profile(ctx, styled_text, active_profile, params);
+    } else if (eff_ref || eff_prompt) {
+        result = voxcpm2_synthesize_clone(ctx, styled_text, eff_ref, eff_prompt, ref_text, params);
+    } else {
+        result = voxcpm2_synthesize(ctx, styled_text, params);
+    }
+
+    int rc = 0;
+    voicecli_options_t save_opts;
+    memset(&save_opts, 0, sizeof(save_opts));
+    if (opts) save_opts = *opts;
+    if (!save_opts.output_path || save_opts.output_path[0] == '\0') {
+        save_opts.output_path = default_output_name;
+    }
+
+    if (!result.success || result.audio_len <= 0) {
+        if (prog.is_tty) fprintf(stderr, "\r\033[K");
+        fprintf(stderr, "[-] VoxCPM2 synthesis failed: %s\n",
+                result.error_msg ? result.error_msg : voxcpm2_get_last_error(ctx));
+        rc = 1;
+    } else {
+        rc = finalize_and_save_audio(result.audio, result.audio_len, result.sample_rate, result.t_total_ms, prog.is_tty, &save_opts);
+    }
+
+    free(styled_text);
+    if (is_temp_ref && prep_ref) remove(prep_ref);
+    if (prep_ref) free(prep_ref);
+    if (is_temp_prompt && prep_prompt) remove(prep_prompt);
+    if (prep_prompt) free(prep_prompt);
+    voxcpm2_free_result(result);
+    voxcpm2_free(ctx);
+    return rc;
+}
+
+static int voxcpm2_run_chunked(
+    const char** chunks,
+    int num_chunks,
+    const char* fallback_model_name,
+    const char* ref_audio,
+    const char* prompt_audio,
+    const char* ref_text,
+    const char* style_prompt,
+    const char* default_output_name,
+    const voicecli_options_t* opts
+) {
+    if (!chunks || num_chunks <= 0) return 1;
+
+    char model_path[4096];
+    char model_label[512];
+    if (resolve_voxcpm2_model_path(opts, fallback_model_name, model_path, sizeof(model_path), model_label, sizeof(model_label)) != 0) {
+        return 1;
+    }
+
+    fprintf(stderr, "[*] [Auto-Chunk] Loading VoxCPM2 model: %s ...\n", model_label);
+    fprintf(stderr, "[*] Target device: CPU (In-Process Native C++17 / GGML SIMD: %s)\n", voicecli_get_active_simd_name());
+
+    voxcpm2_context_t* ctx = voxcpm2_init();
+    if (!ctx) {
+        fprintf(stderr, "[-] Error: Failed to initialize native VoxCPM2 context\n");
+        return 1;
+    }
+    if (!voxcpm2_load_model(ctx, model_path)) {
+        fprintf(stderr, "[-] Error: Failed to load VoxCPM2 model '%s': %s\n",
+                model_path, voxcpm2_get_last_error(ctx));
+        voxcpm2_free(ctx);
+        return 1;
+    }
+    fprintf(stderr, "[+] VoxCPM2 model loaded successfully. Processing %d chunks in memory...\n", num_chunks);
+
+    char* prep_ref = NULL;
+    char* prep_prompt = NULL;
+    int is_temp_ref = 0;
+    int is_temp_prompt = 0;
+    const char* eff_ref = NULL;
+    const char* eff_prompt = NULL;
+    const char* active_profile = NULL;
+
+    prepare_voxcpm2_clone_inputs(
+        ctx, ref_audio, prompt_audio, ref_text, opts,
+        &prep_ref, &is_temp_ref, &prep_prompt, &is_temp_prompt,
+        &eff_ref, &eff_prompt, &active_profile
+    );
+
+    float speed = opts ? opts->speed : 1.0f;
+    if (fabsf(speed - 1.0f) >= 0.01f) {
+        fprintf(stderr, "[*] Speech speed multiplier: %.2fx\n", speed);
+    }
+
+    size_t total_samples = 0;
+    size_t audio_capacity = 48000 * 60;
+    float* full_audio = (float*)malloc(audio_capacity * sizeof(float));
+    if (!full_audio) {
+        fprintf(stderr, "[-] Error: Failed to allocate 48kHz audio buffer\n");
+        if (is_temp_ref && prep_ref) remove(prep_ref);
+        if (prep_ref) free(prep_ref);
+        if (is_temp_prompt && prep_prompt) remove(prep_prompt);
+        if (prep_prompt) free(prep_prompt);
+        voxcpm2_free(ctx);
+        return 1;
+    }
+
+    int sample_rate = 48000;
+    float speech_rate_scale = 1.0f;
+    voxcpm2_params_t params = build_voxcpm2_params(opts);
+    params.streaming = 0;
+
+    for (int i = 0; i < num_chunks; i++) {
+        char preview[64];
+        format_chunk_preview(chunks[i], preview, sizeof(preview));
+        fprintf(stderr, "\n[*] Chunk [%d/%d] (%zu chars): \"%s\"\n", i + 1, num_chunks, strlen(chunks[i]), preview);
+
+        tts_progress_t prog;
+        init_tts_progress(&prog, chunks[i], speech_rate_scale, 0, model_label);
+        voxcpm2_set_phase_progress_callback(ctx, on_phase_progress, &prog);
+
+        char* styled_chunk = format_voxcpm2_styled_text(style_prompt, chunks[i]);
+        voxcpm2_result_t result;
+        if (active_profile) {
+            result = voxcpm2_synthesize_with_profile(ctx, styled_chunk, active_profile, params);
+        } else if (eff_ref || eff_prompt) {
+            result = voxcpm2_synthesize_clone(ctx, styled_chunk, eff_ref, eff_prompt, ref_text, params);
+        } else {
+            result = voxcpm2_synthesize(ctx, styled_chunk, params);
+        }
+        free(styled_chunk);
+
+        if (!result.success || result.audio_len <= 0) {
+            if (prog.is_tty) fprintf(stderr, "\r\033[K");
+            fprintf(stderr, "[-] Warning: Chunk %d synthesis failed: %s\n", i + 1,
+                    result.error_msg ? result.error_msg : voxcpm2_get_last_error(ctx));
+            voxcpm2_free_result(result);
+            continue;
+        }
+
+        speech_rate_scale = update_adaptive_speech_rate(speech_rate_scale, &prog);
+        sample_rate = result.sample_rate;
+        double chunk_sec = (double)result.audio_len / (double)result.sample_rate;
+        double wall_sec = (double)result.t_total_ms / 1000.0;
+        double rtf = wall_sec > 0.0 ? chunk_sec / wall_sec : 0.0;
+        if (prog.is_tty) {
+            fprintf(stderr, "\r\033[K[+] Chunk [%d/%d] synthesized: %.2fs audio (%.2fx real-time)\n",
+                    i + 1, num_chunks, chunk_sec, rtf);
+        } else {
+            fprintf(stderr, "[+] Chunk [%d/%d] synthesized: %.2fs audio (%.2fx real-time)\n",
+                    i + 1, num_chunks, chunk_sec, rtf);
+        }
+
+        append_chunk_audio(
+            &full_audio,
+            &total_samples,
+            &audio_capacity,
+            result.audio,
+            result.audio_len,
+            sample_rate,
+            i == num_chunks - 1
+        );
+
+        voxcpm2_free_result(result);
+    }
+
+    int rc = 0;
+    const char* output_path = (opts && opts->output_path && opts->output_path[0] != '\0')
+        ? opts->output_path
+        : default_output_name;
+    if (total_samples > 0) {
+        if (fabsf(speed - 1.0f) >= 0.01f) {
+            int stretched_len = 0;
+            float* stretched = apply_sola_timestretch(full_audio, (int)total_samples, sample_rate, speed, &stretched_len);
+            if (stretched && stretched_len > 0) {
+                double orig_sec = (double)total_samples / (double)sample_rate;
+                double new_sec = (double)stretched_len / (double)sample_rate;
+                fprintf(stderr, "[*] Applied speed multiplier %.2fx: duration %.2fs -> %.2fs\n", speed, orig_sec, new_sec);
+                free(full_audio);
+                full_audio = stretched;
+                total_samples = (size_t)stretched_len;
+            }
+        }
+        if (opts && opts->normalize) {
+            apply_peak_normalization(full_audio, total_samples);
+        }
+        double total_audio_sec = (double)total_samples / (double)sample_rate;
+        fprintf(stderr, "\n============================================================\n");
+        fprintf(stderr, "[+] All %d chunks synthesized successfully!\n", num_chunks);
+        fprintf(stderr, "[+] Total stitched audio duration: %.2fs (~%.1f min)\n",
+               total_audio_sec, total_audio_sec / 60.0);
+        fprintf(stderr, "[*] Saving combined audio to %s (Sample Rate: %d Hz)...\n",
+                strcmp(output_path, "-") == 0 ? "stdout" : output_path, sample_rate);
+        if (save_wav_file(output_path, full_audio, (int)total_samples, sample_rate) == 0) {
+            fprintf(stderr, "[+] Audio generation complete!\n");
+            if (opts && opts->play && strcmp(output_path, "-") != 0) {
+                play_audio_file(output_path);
+            }
+        } else {
+            fprintf(stderr, "[-] Error: Failed to write audio file %s\n", output_path);
+            rc = 1;
+        }
+        fprintf(stderr, "============================================================\n");
+    } else {
+        fprintf(stderr, "[-] Error: No audio samples were generated.\n");
+        rc = 1;
+    }
+
+    if (is_temp_ref && prep_ref) remove(prep_ref);
+    if (prep_ref) free(prep_ref);
+    if (is_temp_prompt && prep_prompt) remove(prep_prompt);
+    if (prep_prompt) free(prep_prompt);
+    free(full_audio);
+    voxcpm2_free(ctx);
+    return rc;
+}
+
 int c_generate_style_ex(const char* text, const char* prompt, const voicecli_options_t* opts) {
     configure_runtime_threads(opts ? opts->threads : 0);
 
     char model_name[256];
-    resolve_model_preset("style", opts ? opts->model_override : NULL, model_name, sizeof(model_name));
+    char model_dir[4096];
+    resolve_qwen3_dir_and_name("style", opts, model_dir, sizeof(model_dir), model_name, sizeof(model_name));
+    if (is_voxcpm2_request(opts, model_name)) {
+        return voxcpm2_run_single(text, model_name, NULL, NULL, NULL, prompt, "output.wav", opts);
+    }
 
     fprintf(stderr, "[*] Loading model: %s ...\n", model_name);
     fprintf(stderr, "[*] Target device: CPU (In-Process Native C++ / GGML SIMD: %s)\n", voicecli_get_active_simd_name());
 
-    const char* model_dir = resolve_model_dir();
     char tok_name[256];
     get_setting_string("tokenizer_model", tok_name, sizeof(tok_name), "qwen-tokenizer-12hz-BF16.gguf");
 
-    if (ensure_file_exists(model_dir, tok_name) != 0 || ensure_file_exists(model_dir, model_name) != 0) {
+    if (ensure_file_exists_from_url(model_dir, tok_name, NULL, NULL) != 0 ||
+        ensure_file_exists_from_url(model_dir, model_name, opts ? opts->download_url : NULL, opts ? opts->fallback_url : NULL) != 0) {
         return 1;
     }
 
@@ -1397,16 +2084,20 @@ int c_generate_style_chunked_ex(const char** chunks, int num_chunks, const char*
     configure_runtime_threads(opts ? opts->threads : 0);
 
     char model_name[256];
-    resolve_model_preset("style", opts ? opts->model_override : NULL, model_name, sizeof(model_name));
+    char model_dir[4096];
+    resolve_qwen3_dir_and_name("style", opts, model_dir, sizeof(model_dir), model_name, sizeof(model_name));
+    if (is_voxcpm2_request(opts, model_name)) {
+        return voxcpm2_run_chunked(chunks, num_chunks, model_name, NULL, NULL, NULL, prompt, "output.wav", opts);
+    }
 
     fprintf(stderr, "[*] [Auto-Chunk] Loading model: %s ...\n", model_name);
     fprintf(stderr, "[*] Target device: CPU (In-Process Native C++ / GGML SIMD: %s)\n", voicecli_get_active_simd_name());
 
-    const char* model_dir = resolve_model_dir();
     char tok_name[256];
     get_setting_string("tokenizer_model", tok_name, sizeof(tok_name), "qwen-tokenizer-12hz-BF16.gguf");
 
-    if (ensure_file_exists(model_dir, tok_name) != 0 || ensure_file_exists(model_dir, model_name) != 0) {
+    if (ensure_file_exists_from_url(model_dir, tok_name, NULL, NULL) != 0 ||
+        ensure_file_exists_from_url(model_dir, model_name, opts ? opts->download_url : NULL, opts ? opts->fallback_url : NULL) != 0) {
         return 1;
     }
 
@@ -1597,16 +2288,26 @@ int c_generate_clone_ex(const char* text, const char* audio_path, const voicecli
     configure_runtime_threads(opts ? opts->threads : 0);
 
     char model_name[256];
-    resolve_model_preset("clone", opts ? opts->model_override : NULL, model_name, sizeof(model_name));
+    char model_dir[4096];
+    resolve_qwen3_dir_and_name("clone", opts, model_dir, sizeof(model_dir), model_name, sizeof(model_name));
+    if (is_voxcpm2_request(opts, model_name)) {
+        return voxcpm2_run_single(
+            text, model_name, audio_path,
+            opts ? opts->prompt_audio : NULL,
+            opts ? opts->ref_text : NULL,
+            opts ? opts->style_prompt : NULL,
+            "clone_output.wav", opts
+        );
+    }
 
     fprintf(stderr, "[*] Loading model: %s ...\n", model_name);
     fprintf(stderr, "[*] Target device: CPU (In-Process Native C++ / GGML SIMD: %s)\n", voicecli_get_active_simd_name());
 
-    const char* model_dir = resolve_model_dir();
     char tok_name[256];
     get_setting_string("tokenizer_model", tok_name, sizeof(tok_name), "qwen-tokenizer-12hz-BF16.gguf");
 
-    if (ensure_file_exists(model_dir, tok_name) != 0 || ensure_file_exists(model_dir, model_name) != 0) {
+    if (ensure_file_exists_from_url(model_dir, tok_name, NULL, NULL) != 0 ||
+        ensure_file_exists_from_url(model_dir, model_name, opts ? opts->download_url : NULL, opts ? opts->fallback_url : NULL) != 0) {
         return 1;
     }
 
@@ -1703,16 +2404,26 @@ int c_generate_clone_chunked_ex(const char** chunks, int num_chunks, const char*
     configure_runtime_threads(opts ? opts->threads : 0);
 
     char model_name[256];
-    resolve_model_preset("clone", opts ? opts->model_override : NULL, model_name, sizeof(model_name));
+    char model_dir[4096];
+    resolve_qwen3_dir_and_name("clone", opts, model_dir, sizeof(model_dir), model_name, sizeof(model_name));
+    if (is_voxcpm2_request(opts, model_name)) {
+        return voxcpm2_run_chunked(
+            chunks, num_chunks, model_name, audio_path,
+            opts ? opts->prompt_audio : NULL,
+            opts ? opts->ref_text : NULL,
+            opts ? opts->style_prompt : NULL,
+            "clone_output.wav", opts
+        );
+    }
 
     fprintf(stderr, "[*] [Auto-Chunk] Loading model: %s ...\n", model_name);
     fprintf(stderr, "[*] Target device: CPU (In-Process Native C++ / GGML SIMD: %s)\n", voicecli_get_active_simd_name());
 
-    const char* model_dir = resolve_model_dir();
     char tok_name[256];
     get_setting_string("tokenizer_model", tok_name, sizeof(tok_name), "qwen-tokenizer-12hz-BF16.gguf");
 
-    if (ensure_file_exists(model_dir, tok_name) != 0 || ensure_file_exists(model_dir, model_name) != 0) {
+    if (ensure_file_exists_from_url(model_dir, tok_name, NULL, NULL) != 0 ||
+        ensure_file_exists_from_url(model_dir, model_name, opts ? opts->download_url : NULL, opts ? opts->fallback_url : NULL) != 0) {
         return 1;
     }
 
@@ -1889,12 +2600,31 @@ int c_generate_speak_ex(const char* text, const char* speaker, const char* promp
     configure_runtime_threads(opts ? opts->threads : 0);
 
     char model_name[256];
-    resolve_model_preset("speak", opts ? opts->model_override : NULL, model_name, sizeof(model_name));
-    const char* model_dir = resolve_model_dir();
+    char model_dir[4096];
+    resolve_qwen3_dir_and_name("speak", opts, model_dir, sizeof(model_dir), model_name, sizeof(model_name));
+
+    if (is_voxcpm2_request(opts, model_name)) {
+        const bool is_list = ((!speaker || strcmp(speaker, "list") == 0) && (!text || text[0] == '\0'));
+        if (is_list) {
+            printf("Model '%s' uses VoxCPM2 2B architecture (no fixed named speakers).\n", model_name);
+            printf("  - Direct multilingual TTS : voicecli speak -m %s -t \"Hello world!\"\n", model_name);
+            printf("  - Natural Voice Design    : voicecli style -m %s -p \"Warm male voice\" -t \"Hello!\"\n", model_name);
+            printf("  - Zero-shot Voice Cloning : voicecli clone -m %s -a ref.wav -t \"Hello!\"\n", model_name);
+            return 0;
+        }
+        if (speaker && speaker[0] != '\0') {
+            fprintf(stderr, "[-] Error: Named speaker '%s' is only supported by Qwen3-TTS CustomVoice models, not VoxCPM2 ('%s').\n",
+                    speaker, model_name);
+            fprintf(stderr, "    Use 'voicecli speak -m %s -t \"...\"' (without -S) for direct TTS, 'voicecli style -p \"...\"' for Voice Design, or 'voicecli clone -a ref.wav' for cloning.\n",
+                    model_name);
+            return 1;
+        }
+        return voxcpm2_run_single(text, model_name, NULL, NULL, NULL, prompt, "speak_output.wav", opts);
+    }
 
     // Fast path for --list-speakers: inspect GGUF metadata header in <5ms without loading weights or vocoder
     if (!speaker || strlen(speaker) == 0 || strcmp(speaker, "list") == 0) {
-        if (ensure_file_exists(model_dir, model_name) != 0) {
+        if (ensure_file_exists_from_url(model_dir, model_name, opts ? opts->download_url : NULL, opts ? opts->fallback_url : NULL) != 0) {
             return 1;
         }
         char* speakers = qwen3_tts_list_speakers_from_model(model_dir, model_name);
@@ -1918,7 +2648,8 @@ int c_generate_speak_ex(const char* text, const char* speaker, const char* promp
     char tok_name[256];
     get_setting_string("tokenizer_model", tok_name, sizeof(tok_name), "qwen-tokenizer-12hz-BF16.gguf");
 
-    if (ensure_file_exists(model_dir, tok_name) != 0 || ensure_file_exists(model_dir, model_name) != 0) {
+    if (ensure_file_exists_from_url(model_dir, tok_name, NULL, NULL) != 0 ||
+        ensure_file_exists_from_url(model_dir, model_name, opts ? opts->download_url : NULL, opts ? opts->fallback_url : NULL) != 0) {
         return 1;
     }
 
@@ -1985,14 +2716,24 @@ int c_generate_speak_chunked_ex(const char** chunks, int num_chunks, const char*
     configure_runtime_threads(opts ? opts->threads : 0);
 
     char model_name[256];
-    resolve_model_preset("speak", opts ? opts->model_override : NULL, model_name, sizeof(model_name));
+    char model_dir[4096];
+    resolve_qwen3_dir_and_name("speak", opts, model_dir, sizeof(model_dir), model_name, sizeof(model_name));
+
+    if (is_voxcpm2_request(opts, model_name)) {
+        if (speaker && speaker[0] != '\0') {
+            fprintf(stderr, "[-] Error: Named speaker '%s' is only supported by Qwen3-TTS CustomVoice models, not VoxCPM2 ('%s').\n",
+                    speaker, model_name);
+            return 1;
+        }
+        return voxcpm2_run_chunked(chunks, num_chunks, model_name, NULL, NULL, NULL, prompt, "speak_output.wav", opts);
+    }
 
     fprintf(stderr, "[*] [Auto-Chunk] Loading CustomVoice model: %s ...\n", model_name);
-    const char* model_dir = resolve_model_dir();
     char tok_name[256];
     get_setting_string("tokenizer_model", tok_name, sizeof(tok_name), "qwen-tokenizer-12hz-BF16.gguf");
 
-    if (ensure_file_exists(model_dir, tok_name) != 0 || ensure_file_exists(model_dir, model_name) != 0) {
+    if (ensure_file_exists_from_url(model_dir, tok_name, NULL, NULL) != 0 ||
+        ensure_file_exists_from_url(model_dir, model_name, opts ? opts->download_url : NULL, opts ? opts->fallback_url : NULL) != 0) {
         return 1;
     }
 
@@ -2087,22 +2828,79 @@ int c_generate_speak_chunked_ex(const char** chunks, int num_chunks, const char*
     return rc;
 }
 
-int c_extract_profile(const char* audio_path, const char* ref_text, const char* output_profile_path, const char* model_override) {
-    if (!audio_path || !output_profile_path) return 1;
-    configure_runtime_threads(0);
+int c_extract_profile_ex(const char* audio_path, const char* ref_text, const char* output_profile_path, const voicecli_options_t* opts) {
+    if (!output_profile_path) return 1;
+    if ((!audio_path || audio_path[0] == '\0') && (!opts || !opts->prompt_audio || opts->prompt_audio[0] == '\0')) {
+        return 1;
+    }
+    configure_runtime_threads(opts ? opts->threads : 0);
 
     char model_name[256];
-    resolve_model_preset("clone", model_override, model_name, sizeof(model_name));
-    const char* model_dir = resolve_model_dir();
+    char model_dir[4096];
+    resolve_qwen3_dir_and_name("clone", opts, model_dir, sizeof(model_dir), model_name, sizeof(model_name));
+
+    if (is_voxcpm2_request(opts, model_name)) {
+        char model_path[4096];
+        char model_label[512];
+        if (resolve_voxcpm2_model_path(opts, model_name, model_path, sizeof(model_path), model_label, sizeof(model_label)) != 0) {
+            return 1;
+        }
+
+        voxcpm2_context_t* ctx = voxcpm2_init();
+        if (!ctx) return 1;
+
+        fprintf(stderr, "[*] Loading AudioVAE encoder from VoxCPM2 model '%s'...\n", model_label);
+        if (!voxcpm2_load_encoder_only(ctx, model_path)) {
+            fprintf(stderr, "[-] Error: Failed to load AudioVAE encoder from '%s': %s\n",
+                    model_path, voxcpm2_get_last_error(ctx));
+            voxcpm2_free(ctx);
+            return 1;
+        }
+
+        char* prep_ref = NULL;
+        char* prep_prompt = NULL;
+        int is_temp_ref = 0;
+        int is_temp_prompt = 0;
+        const char* eff_ref = NULL;
+        const char* eff_prompt = NULL;
+
+        if (audio_path && audio_path[0] != '\0') {
+            prep_ref = prepare_reference_audio_sr(audio_path, 16000, &is_temp_ref);
+            eff_ref = prep_ref;
+        }
+        if (opts && opts->prompt_audio && opts->prompt_audio[0] != '\0') {
+            prep_prompt = prepare_reference_audio_sr(opts->prompt_audio, 16000, &is_temp_prompt);
+            eff_prompt = prep_prompt;
+        } else if (eff_ref && ref_text && ref_text[0] != '\0') {
+            eff_prompt = eff_ref;
+        }
+
+        int rc = 0;
+        if (!voxcpm2_extract_profile(ctx, eff_ref, eff_prompt, ref_text, output_profile_path)) {
+            fprintf(stderr, "[-] Error: Failed to extract VoxCPM2 voice profile: %s\n", voxcpm2_get_last_error(ctx));
+            rc = 1;
+        } else {
+            fprintf(stderr, "[+] VoxCPM2 voice profile saved to: %s\n", output_profile_path);
+        }
+
+        if (is_temp_ref && prep_ref) remove(prep_ref);
+        if (prep_ref) free(prep_ref);
+        if (is_temp_prompt && prep_prompt) remove(prep_prompt);
+        if (prep_prompt) free(prep_prompt);
+        voxcpm2_free(ctx);
+        return rc;
+    }
+
+    if (!audio_path || audio_path[0] == '\0') return 1;
     const bool need_icl = (ref_text && strlen(ref_text) > 0);
 
-    if (ensure_file_exists(model_dir, model_name) != 0) {
+    if (ensure_file_exists_from_url(model_dir, model_name, opts ? opts->download_url : NULL, opts ? opts->fallback_url : NULL) != 0) {
         return 1;
     }
     if (need_icl) {
         char tok_name[256];
         get_setting_string("tokenizer_model", tok_name, sizeof(tok_name), "qwen-tokenizer-12hz-BF16.gguf");
-        if (ensure_file_exists(model_dir, tok_name) != 0) {
+        if (ensure_file_exists_from_url(model_dir, tok_name, NULL, NULL) != 0) {
             return 1;
         }
     }
@@ -2149,8 +2947,26 @@ int c_extract_profile(const char* audio_path, const char* ref_text, const char* 
     return rc;
 }
 
+int c_extract_profile(const char* audio_path, const char* ref_text, const char* output_profile_path, const char* model_override) {
+    voicecli_options_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.model_override = model_override;
+    opts.temperature = -1.0f;
+    opts.top_k = -1;
+    return c_extract_profile_ex(audio_path, ref_text, output_profile_path, &opts);
+}
+
 int c_download_models(const char* preset) {
     const char* model_dir = resolve_model_dir();
+    if (preset && is_voxcpm2_model_name(preset)) {
+        char model_name[256];
+        resolve_model_preset("style", preset, model_name, sizeof(model_name));
+        char primary[1024];
+        snprintf(primary, sizeof(primary),
+            "https://huggingface.co/NANI-Nithin/VoxCPM2-GGUF/resolve/main/%s", model_name);
+        return ensure_file_exists_from_url(model_dir, model_name, primary, NULL) == 0 ? 0 : 1;
+    }
+
     char tok_name[256];
     get_setting_string("tokenizer_model", tok_name, sizeof(tok_name), "qwen-tokenizer-12hz-BF16.gguf");
 
@@ -2164,6 +2980,18 @@ int c_download_models(const char* preset) {
     if (ensure_file_exists(model_dir, style_model) != 0) return 1;
     if (ensure_file_exists(model_dir, clone_model) != 0) return 1;
     return 0;
+}
+
+const char* c_get_active_simd_name(void) {
+    return voicecli_get_active_simd_name();
+}
+
+int32_t c_get_default_threads(void) {
+    return qwen3_tts_get_cpu_threads();
+}
+
+int32_t c_get_compiled_backend_mask(void) {
+    return qwen3_tts_get_compiled_backend_mask();
 }
 
 void c_print_system_info(void) {

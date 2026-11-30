@@ -19,6 +19,7 @@
 /models/
 *.gguf
 *.bin
+*.vcp2
 *.json.tmp
 *.part
 
